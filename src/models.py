@@ -38,6 +38,12 @@ class ChatCompletionRequest(BaseModel):
     stream: Optional[bool] = False
     thinking: Optional[Dict[str, Any]] = None
     
+    # 额外 OpenAI 兼容参数
+    top_p: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    stop: Optional[Any] = None  # str 或 List[str]
+    
     # 扩展字段
     strategy: Optional[Literal["system", "message"]] = None  # 注入策略
     include_skill_tool: Optional[bool] = True  # 是否注入 Skill 工具

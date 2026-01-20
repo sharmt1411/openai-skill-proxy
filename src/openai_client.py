@@ -75,6 +75,45 @@ class OpenAIClient:
         response.raise_for_status()
         return response.json()
     
+    async def chat_completion_stream(
+        self,
+        messages: List[Dict[str, Any]],
+        model: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        **kwargs
+    ):
+        """
+        流式聊天完成请求
+        
+        Args:
+            messages: 消息列表
+            model: 模型名称
+            tools: 工具定义列表
+            **kwargs: 其他参数 (temperature, max_tokens, top_p 等)
+            
+        Yields:
+            原始 SSE 行 (bytes)
+        """
+        payload = {
+            "model": model or self.default_model,
+            "messages": messages,
+            "stream": True,
+        }
+        
+        if tools:
+            payload["tools"] = tools
+        
+        # 添加所有其他参数
+        for key, value in kwargs.items():
+            if value is not None:
+                payload[key] = value
+        
+        async with self.client.stream("POST", "/chat/completions", json=payload) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if line:
+                    yield line
+    
     async def close(self):
         """关闭客户端"""
         await self.client.aclose()

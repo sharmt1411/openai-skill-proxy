@@ -19,6 +19,8 @@ class Config:
     # Skill 配置
     SKILL_STRATEGY: str = os.getenv("SKILL_STRATEGY", "message")  # "system" 或 "message"
     SKILLS_DIR: str = os.getenv("SKILLS_DIR", "skills")
+    # 二次请求（附加Skill后）是否开启思考模式：true=保持原样, false=关闭思考
+    SKILL_SECOND_CALL_THINKING: bool = os.getenv("SKILL_SECOND_CALL_THINKING", "false").lower() == "true"
     
     # 服务配置
     HOST: str = os.getenv("HOST", "0.0.0.0")

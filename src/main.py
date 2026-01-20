@@ -9,7 +9,7 @@ from typing import List, Dict, Any, Optional
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .config import config
 from .models import ChatCompletionRequest, Message
@@ -144,6 +144,218 @@ async def handle_skill_tool_call(
     return modified_messages, skill_name
 
 
+def build_extra_params(request: ChatCompletionRequest) -> Dict[str, Any]:
+    """构建额外请求参数，直接透传给上游 API"""
+    params = {}
+    if request.temperature is not None:
+        params["temperature"] = request.temperature
+    if request.max_tokens is not None:
+        params["max_tokens"] = request.max_tokens
+    if request.top_p is not None:
+        params["top_p"] = request.top_p
+    if request.frequency_penalty is not None:
+        params["frequency_penalty"] = request.frequency_penalty
+    if request.presence_penalty is not None:
+        params["presence_penalty"] = request.presence_penalty
+    if request.stop is not None:
+        params["stop"] = request.stop
+    if request.thinking is not None:
+        params["thinking"] = request.thinking
+    if request.tool_choice is not None:
+        params["tool_choice"] = request.tool_choice
+    return params
+
+
+async def stream_chat_completions(request: ChatCompletionRequest):
+    """
+    流式处理聊天完成请求
+    
+    核心逻辑:
+    1. 实时转发 content 和 reasoning_content
+    2. 检测到 tool_calls 时判断首个工具名称:
+       - 非 Skill: 后续所有 chunks 直接透传
+       - 是 Skill: 累积参数，不转发，流结束后二次请求
+    3. 二次请求的响应追加流式转发
+    """
+    logger.info("进入流式处理模式")
+    
+    messages = messages_to_dict(request.messages)
+    strategy_cls = get_strategy(request.strategy)
+    
+    # 准备工具列表
+    tools = []
+    if request.tools:
+        tools = [t.model_dump() for t in request.tools]
+    if request.include_skill_tool:
+        skill_tool = skill_loader.build_skill_tool_definition()
+        tools.append(skill_tool)
+    
+    extra_params = build_extra_params(request)
+    
+    # 状态变量
+    accumulated_content = ""        # 累积的文本内容
+    accumulated_reasoning = ""      # 累积的思考内容
+    tool_calls_data = {}            # 累积的 tool_calls: {index: {id, name, arguments}}
+    is_skill_call = None            # None=未确定, True=Skill, False=非Skill
+    passthrough_mode = False        # 直接透传模式
+    
+    logger.info(">>> 开始第一次流式 LLM 调用...")
+    
+    async for line in openai_client.chat_completion_stream(
+        messages=messages,
+        model=request.model,
+        tools=tools if tools else None,
+        **extra_params
+    ):
+        # 处理 SSE 行
+        if not line.startswith("data: "):
+            continue
+        
+        data_str = line[6:]  # 去掉 "data: " 前缀
+        
+        # 处理结束标记
+        if data_str.strip() == "[DONE]":
+            # Skill 模式不在这里发送 [DONE]，等二次请求完成后发送
+            if is_skill_call is not True:
+                yield line + "\n\n"
+            break
+        
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        
+        choices = chunk.get("choices", [])
+        if not choices:
+            # 如果是最终的 usage 信息等，非 Skill 模式下透传
+            if is_skill_call is not True:
+                yield line + "\n\n"
+            continue
+        
+        delta = choices[0].get("delta", {})
+        
+        # 处理 content
+        content = delta.get("content", "")
+        if content:
+            accumulated_content += content
+        
+        # 处理 reasoning_content (思考内容)
+        reasoning = delta.get("reasoning_content", "")
+        if reasoning:
+            accumulated_reasoning += reasoning
+        
+        # 处理 tool_calls
+        tc_deltas = delta.get("tool_calls", [])
+        for tc in tc_deltas:
+            idx = tc.get("index", 0)
+            
+            if idx not in tool_calls_data:
+                tool_calls_data[idx] = {"id": "", "name": "", "arguments": ""}
+            
+            if "id" in tc:
+                tool_calls_data[idx]["id"] = tc["id"]
+            
+            func = tc.get("function", {})
+            if "name" in func:
+                tool_calls_data[idx]["name"] = func["name"]
+                
+                # 首次检测到工具名称，判断是否是 Skill
+                if is_skill_call is None:
+                    if func["name"] == "Skill":
+                        is_skill_call = True
+                        logger.info("检测到 Skill 工具调用，进入拦截模式")
+                    else:
+                        is_skill_call = False
+                        passthrough_mode = True
+                        logger.info(f"检测到非 Skill 工具: {func['name']}，进入透传模式")
+            
+            if "arguments" in func:
+                tool_calls_data[idx]["arguments"] += func["arguments"]
+        
+        # 根据模式决定是否转发
+        if passthrough_mode:
+            # 非 Skill 工具调用，直接透传所有内容
+            yield line + "\n\n"
+        elif is_skill_call is True:
+            # Skill 模式：只转发 content 和 reasoning_content
+            if content or reasoning:
+                # 构建只包含 content/reasoning 的 chunk 转发
+                forward_delta = {"role": "assistant"}
+                if content:
+                    forward_delta["content"] = content
+                if reasoning:
+                    forward_delta["reasoning_content"] = reasoning
+                
+                forward_chunk = chunk.copy()
+                forward_chunk["choices"] = [{"delta": forward_delta, "index": 0}]
+                yield f"data: {json.dumps(forward_chunk, ensure_ascii=False)}\n\n"
+        else:
+            # 还未检测到 tool_calls，正常转发
+            yield line + "\n\n"
+    
+    logger.info(f"第一次流式调用完成: content长度={len(accumulated_content)}, "
+                f"reasoning长度={len(accumulated_reasoning)}, "
+                f"tool_calls数量={len(tool_calls_data)}, is_skill={is_skill_call}")
+    
+    # 如果没有 Skill 调用，结束
+    if is_skill_call is not True:
+        logger.info("无 Skill 调用，流式结束")
+        return
+    
+    # 处理 Skill 调用：构建完整的 tool_call 并进行二次请求
+    logger.info(">>> 开始处理 Skill 工具调用并发起二次请求...")
+    
+    # 构建 tool_call 对象
+    skill_tool_call = None
+    for idx, tc_data in tool_calls_data.items():
+        if tc_data["name"] == "Skill":
+            skill_tool_call = {
+                "id": tc_data["id"],
+                "type": "function",
+                "function": {
+                    "name": tc_data["name"],
+                    "arguments": tc_data["arguments"]
+                }
+            }
+            break
+    
+    if not skill_tool_call:
+        logger.warning("未找到 Skill 工具调用数据")
+        yield "data: [DONE]\n\n"
+        return
+    
+    # 应用策略处理 skill
+    try:
+        modified_messages, skill_name = await handle_skill_tool_call(
+            skill_tool_call, messages, strategy_cls
+        )
+        logger.info(f"Skill '{skill_name}' 已加载，发起二次流式请求")
+    except HTTPException as e:
+        logger.error(f"Skill 处理失败: {e.detail}")
+        yield "data: [DONE]\n\n"
+        return
+    
+    # 第二次流式调用（带 skill 上下文）
+    logger.info(">>> 开始第二次流式 LLM 调用...")
+    
+    # 根据配置决定二次请求是否开启思考
+    second_call_params = extra_params.copy()
+    if not config.SKILL_SECOND_CALL_THINKING:
+        # 关闭思考模式：使用 {"type": "disabled"}
+        second_call_params["thinking"] = {"type": "disabled"}
+        logger.info("二次请求已关闭思考模式 (SKILL_SECOND_CALL_THINKING=false)")
+    
+    async for line in openai_client.chat_completion_stream(
+        messages=modified_messages,
+        model=request.model,
+        tools=tools if tools else None,
+        **second_call_params
+    ):
+        yield line + "\n\n"
+    
+    logger.info("流式处理完成")
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: ChatCompletionRequest):
     """
@@ -153,12 +365,25 @@ async def chat_completions(request: ChatCompletionRequest):
     1. 自动注入 Skill 工具定义
     2. 处理 LLM 的 Skill 工具调用
     3. 注入 skill 内容后继续对话
+    
+    支持流式和非流式两种模式
     """
     logger.info("="*60)
-    logger.info("收到 /v1/chat/completions 请求")
+    logger.info(f"收到 /v1/chat/completions 请求 (stream={request.stream})")
     logger.debug(f"请求参数: model={request.model}, strategy={request.strategy}, "
                  f"include_skill_tool={request.include_skill_tool}, "
                  f"temperature={request.temperature}, max_tokens={request.max_tokens}")
+    
+    # 流式模式
+    if request.stream:
+        return StreamingResponse(
+            stream_chat_completions(request),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+            }
+        )
     
     messages = messages_to_dict(request.messages)
     logger.debug(f"消息数量: {len(messages)}")
@@ -246,13 +471,22 @@ async def chat_completions(request: ChatCompletionRequest):
     
     # 第二次调用 LLM（带 skill 上下文）
     logger.info(">>> 开始第二次 LLM 调用（带 skill 上下文）...")
+    
+    # 根据配置决定二次请求是否开启思考
+    if not config.SKILL_SECOND_CALL_THINKING:
+        # 关闭思考模式：使用 {"type": "disabled"}
+        second_call_thinking = {"type": "disabled"}
+        logger.info("二次请求已关闭思考模式 (SKILL_SECOND_CALL_THINKING=false)")
+    else:
+        second_call_thinking = request.thinking
+    
     final_response = await openai_client.chat_completion(
         messages=modified_messages,
         model=request.model,
         tools=tools if tools else None,
         temperature=request.temperature,
         max_tokens=request.max_tokens,
-        thinking=request.thinking,
+        thinking=second_call_thinking,
     )
     logger.info("<<< 第二次 LLM 调用完成")
     

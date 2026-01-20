@@ -169,9 +169,18 @@ cp .env.example .env
 OPENAI_API_KEY=your-api-key
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_MODEL=gpt-4
-SKILL_STRATEGY=message
+SKILL_STRATEGY=message                    # system 或 message
 SKILLS_DIR=skills
+SKILL_SECOND_CALL_THINKING=false          # 二次请求是否开启思考
 ```
+
+| 配置项                       | 说明                                                               |
+| ---------------------------- | ------------------------------------------------------------------ |
+| `SKILL_STRATEGY`             | 技能注入策略：`system`(替换占位符) 或 `message`(消息注入)          |
+| `SKILL_SECOND_CALL_THINKING` | 附加 Skill 后的二次请求是否开启思考模式：`true`=保持, `false`=关闭 |
+
+> **关于二次思考**：当检测到 Skill 调用时，系统会注入技能内容并发起二次请求。  
+> 设置为 `false` 可以避免二次请求再次执行思考过程，加快响应速度。
 
 ### 3. 启动服务
 
@@ -213,8 +222,38 @@ POST /v1/chat/completions
 
 | 参数                 | 类型                  | 说明                               |
 | -------------------- | --------------------- | ---------------------------------- |
-| `strategy`           | `system` \| `message` | 注入策略（默认从环境变量读取）     |
+| `strategy`           | `system` \| `message` | 注入策略（默认从env环境变量读取）  |
 | `include_skill_tool` | `boolean`             | 是否包含 Skill 工具（默认 `true`） |
+| `stream`             | `boolean`             | 是否启用流式输出（默认 `false`）   |
+| `top_p`              | `float`               | 采样参数（直接透传上游）           |
+| `temperature`        | `float`               | 温度参数（直接透传上游）           |
+| `max_tokens`         | `integer`             | 最大 token 数（直接透传上游）      |
+
+### 流式请求
+
+支持 SSE 流式输出，设置 `stream: true` 即可：
+
+```json
+{
+  "model": "gpt-4",
+  "messages": [{ "role": "user", "content": "你好" }],
+  "stream": true
+}
+```
+
+**流式 Skill 调用处理**：
+
+当流式回复中检测到 `Skill` 工具调用时：
+
+1. 已输出的内容（思考/文本）**继续转发**，不断开连接
+2. 系统注入 Skill 内容后发起**二次请求**
+3. 二次请求的响应**追加**到当前流中
+
+```
+用户请求 → 流式输出(思考内容)... → 检测到Skill调用 → 注入Skill → 二次请求 → 追加输出回复 → [DONE]
+```
+
+> 如果首个工具调用**不是 Skill**，则直接透传所有内容，不做拦截。
 
 ### 技能管理
 
