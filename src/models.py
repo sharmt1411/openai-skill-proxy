@@ -36,6 +36,7 @@ class ChatCompletionRequest(BaseModel):
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     stream: Optional[bool] = False
+    thinking: Optional[Dict[str, Any]] = None
     
     # 扩展字段
     strategy: Optional[Literal["system", "message"]] = None  # 注入策略

@@ -2,6 +2,7 @@
 Skill API 主服务 - FastAPI 实现 OpenAI 格式接口
 """
 import json
+import logging
 import time
 import uuid
 from typing import List, Dict, Any, Optional
@@ -16,6 +17,45 @@ from .skill_loader import skill_loader
 from .openai_client import openai_client
 from .strategy_system import SystemPromptStrategy
 from .strategy_message import MessageInjectionStrategy
+
+# 配置日志
+logger = logging.getLogger(__name__)
+
+# 创建日志格式
+log_format = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+
+# 控制台处理器
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.DEBUG)
+console_handler.setFormatter(log_format)
+
+# 文件处理器 - 保存到 logs 目录
+import os
+log_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs")
+os.makedirs(log_dir, exist_ok=True)
+log_file = os.path.join(log_dir, "api_debug.log")
+
+# 自定义文件处理器：每次写入后立即刷新
+class FlushingFileHandler(logging.FileHandler):
+    def emit(self, record):
+        super().emit(record)
+        self.flush()
+
+file_handler = FlushingFileHandler(log_file, encoding='utf-8')
+file_handler.setLevel(logging.DEBUG)
+file_handler.setFormatter(log_format)
+
+# 配置根日志器
+logging.basicConfig(
+    level=logging.DEBUG,
+    handlers=[console_handler, file_handler]
+)
+
+# 降低第三方库的日志级别，只显示警告及以上
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("uvicorn").setLevel(logging.INFO)
+logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 
 @asynccontextmanager
@@ -70,6 +110,10 @@ async def handle_skill_tool_call(
     """
     处理 Skill 工具调用
     
+    消息流程:
+    - 系统提示词模式: 替换 {{SKILL}} + 添加 tool_calls 链
+    - 消息注入模式: 添加 tool_calls 链 + 附加 user 消息(skill内容)
+    
     Returns:
         (修改后的消息列表, skill 名称)
     """
@@ -91,8 +135,11 @@ async def handle_skill_tool_call(
             detail=f"Unknown skill: {skill_name}"
         )
     
-    # 应用 skill
-    modified_messages = strategy_cls.apply_skill(messages, skill)
+    # 应用策略处理 skill 内容
+    # 策略会返回：
+    #   - system 模式: 替换了 {{SKILL}} 的消息列表
+    #   - message 模式: 原消息列表（skill 内容稍后单独附加）
+    modified_messages = strategy_cls.apply_skill(messages, skill, tool_call)
     
     return modified_messages, skill_name
 
@@ -107,20 +154,39 @@ async def chat_completions(request: ChatCompletionRequest):
     2. 处理 LLM 的 Skill 工具调用
     3. 注入 skill 内容后继续对话
     """
+    logger.info("="*60)
+    logger.info("收到 /v1/chat/completions 请求")
+    logger.debug(f"请求参数: model={request.model}, strategy={request.strategy}, "
+                 f"include_skill_tool={request.include_skill_tool}, "
+                 f"temperature={request.temperature}, max_tokens={request.max_tokens}")
+    
     messages = messages_to_dict(request.messages)
+    logger.debug(f"消息数量: {len(messages)}")
+    for i, msg in enumerate(messages):
+        role = msg.get('role', 'unknown')
+        content_preview = str(msg.get('content', ''))[:100]
+        logger.debug(f"  消息[{i}]: role={role}, content预览={content_preview}...")
+    
     strategy_cls = get_strategy(request.strategy)
+    logger.info(f"使用策略: {strategy_cls.__name__}")
     
     # 准备工具列表
     tools = []
     if request.tools:
         tools = [t.model_dump() for t in request.tools]
+        logger.debug(f"用户提供的工具数量: {len(tools)}")
     
     # 注入 Skill 工具
     if request.include_skill_tool:
         skill_tool = skill_loader.build_skill_tool_definition()
         tools.append(skill_tool)
+        logger.info("已注入 Skill 元工具")
+    
+    tool_names = [t.get('function', {}).get('name', 'unknown') for t in tools] if tools else []
+    logger.debug(f"最终工具列表: {tool_names}")
     
     # 第一次调用 LLM
+    logger.info(">>> 开始第一次 LLM 调用...")
     response = await openai_client.chat_completion(
         messages=messages,
         model=request.model,
@@ -128,15 +194,27 @@ async def chat_completions(request: ChatCompletionRequest):
         tool_choice=request.tool_choice,
         temperature=request.temperature,
         max_tokens=request.max_tokens,
+        thinking=request.thinking,
     )
+    logger.info("<<< 第一次 LLM 调用完成")
     
     # 检查是否有 Skill 工具调用
     choices = response.get("choices", [])
+    logger.debug(f"响应中 choices 数量: {len(choices)}")
+    
     if not choices:
+        logger.warning("响应中没有 choices，直接返回")
         return JSONResponse(content=response)
     
     assistant_message = choices[0].get("message", {})
     tool_calls = assistant_message.get("tool_calls", [])
+    logger.debug(f"助手消息中 tool_calls 数量: {len(tool_calls)}")
+    
+    if tool_calls:
+        for i, tc in enumerate(tool_calls):
+            func_name = tc.get('function', {}).get('name', 'unknown')
+            func_args = tc.get('function', {}).get('arguments', '{}')
+            logger.debug(f"  tool_call[{i}]: name={func_name}, args={func_args}")
     
     # 查找 Skill 工具调用
     skill_tool_call = None
@@ -147,37 +225,65 @@ async def chat_completions(request: ChatCompletionRequest):
     
     # 如果没有 Skill 调用，直接返回
     if not skill_tool_call:
+        logger.info("未检测到 Skill 工具调用，直接返回第一次响应")
+        assistant_content = assistant_message.get('content', '')[:200]
+        logger.debug(f"助手回复预览: {assistant_content}...")
         return JSONResponse(content=response)
     
-    # 处理 Skill 工具调用
+    logger.info(f"检测到 Skill 工具调用: {skill_tool_call}")
+    
+    # 处理 Skill 工具调用（策略会自动添加 tool_call 消息链）
+    logger.info(">>> 开始处理 Skill 工具调用...")
     modified_messages, skill_name = await handle_skill_tool_call(
         skill_tool_call, messages, strategy_cls
     )
-    
-    # 添加 assistant 的工具调用消息
-    modified_messages.append({
-        "role": "assistant",
-        "content": None,
-        "tool_calls": [skill_tool_call]
-    })
-    
-    # 添加工具调用结果
-    modified_messages.append({
-        "role": "tool",
-        "tool_call_id": skill_tool_call["id"],
-        "content": f'<command-message>The "{skill_name}" skill is loading</command-message>'
-    })
+    logger.info(f"<<< Skill 处理完成，使用的 skill: {skill_name}")
+    logger.debug(f"修改后消息数量: {len(modified_messages)}")
+    for i, msg in enumerate(modified_messages):
+        role = msg.get('role', 'unknown')
+        content_preview = str(msg.get('content', ''))[:100]
+        logger.debug(f"  >>修改后消息[{i}]: role={role}, content预览={content_preview}...")
     
     # 第二次调用 LLM（带 skill 上下文）
+    logger.info(">>> 开始第二次 LLM 调用（带 skill 上下文）...")
     final_response = await openai_client.chat_completion(
         messages=modified_messages,
         model=request.model,
         tools=tools if tools else None,
         temperature=request.temperature,
         max_tokens=request.max_tokens,
+        thinking=request.thinking,
     )
+    logger.info("<<< 第二次 LLM 调用完成")
     
-    return JSONResponse(content=final_response)
+    # 记录最终响应信息
+    final_choices = final_response.get("choices", [])
+    if final_choices:
+        final_content = final_choices[0].get('message', {}).get('content', '')[:200]
+        logger.debug(f"最终回复预览: {final_content}...")
+    
+    logger.info("请求处理完成")
+    logger.info("="*60)
+    
+    # 构建增强响应：包含修改后的消息列表，让客户端可以维持完整上下文
+    # 将 assistant 的最终回复也添加到消息列表中
+    final_assistant_message = final_choices[0].get("message", {}) if final_choices else {}
+    complete_messages = modified_messages.copy()
+    complete_messages.append({
+        "role": "assistant",
+        "content": final_assistant_message.get("content", "")
+    })
+    
+    # 在响应中添加额外字段
+    enhanced_response = final_response.copy()
+    enhanced_response["_skill_context"] = {
+        "skill_used": skill_name,
+        "messages": complete_messages  # 包含完整消息链，客户端应用此更新消息历史
+    }
+    
+    logger.debug(f"返回增强响应，包含 {len(complete_messages)} 条消息供客户端更新")
+    
+    return JSONResponse(content=enhanced_response)
 
 
 @app.get("/v1/skills/list")

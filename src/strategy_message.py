@@ -17,28 +17,55 @@ class MessageInjectionStrategy:
     """消息注入策略"""
     
     @staticmethod
-    def apply_skill(messages: List[Dict[str, Any]], skill: Skill) -> List[Dict[str, Any]]:
+    def apply_skill(
+        messages: List[Dict[str, Any]], 
+        skill: Skill,
+        tool_call: Dict[str, Any] = None
+    ) -> List[Dict[str, Any]]:
         """
-        应用 skill：在消息末尾注入 skill 内容
+        应用 skill：添加 tool_call 链，然后附加 skill 内容作为 user 消息
+        
+        消息流程:
+        1. 保留原始消息
+        2. 添加 assistant 的 tool_calls 消息
+        3. 添加 tool result 告知"技能已加载"
+        4. 附加 user 消息（包含 skill 内容）
         
         Args:
             messages: 消息列表
             skill: 要应用的 skill
+            tool_call: LLM 返回的工具调用信息
             
         Returns:
             修改后的消息列表（包含注入的 skill 消息）
         """
         result = messages.copy()
         
-        # 构建 skill 注入消息
+        # 1. 添加 assistant 的 tool_calls 消息
+        if tool_call:
+            result.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [tool_call]
+            })
+            
+            # 2. 添加 tool result
+            result.append({
+                "role": "tool",
+                "tool_call_id": tool_call["id"],
+                "content": f'<command-message>The "{skill.name}" skill is loading</command-message>'
+            })
+        
+        # 3. 构建并附加 skill 注入消息
         skill_message = {
             "role": "user",
             "content": f"""{SKILL_START_TAG}{skill.name}]
-<command-message>The "{skill.name}" skill is loading</command-message>
 
 {skill.content}
 
-{SKILL_END_TAG}"""
+{SKILL_END_TAG}
+
+请根据上述技能知识库的内容回答用户的问题。"""
         }
         
         result.append(skill_message)
