@@ -1,5 +1,7 @@
 # Skill API
 
+中文 | [English](README_EN.md)
+
 基于 [Claude Agent Skills](https://leehanchung.github.io/blogs/2025/10/26/claude-skills-deep-dive/) 设计理念实现的 OpenAI 格式 API 服务，支持 Skill 元工具。
 
 ## 特性
