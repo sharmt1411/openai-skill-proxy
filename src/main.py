@@ -17,6 +17,7 @@ from .skill_loader import skill_loader
 from .openai_client import openai_client
 from .strategy_system import SystemPromptStrategy
 from .strategy_message import MessageInjectionStrategy
+from .skill_marker import extract_skill_marker, append_skill_marker
 
 # 配置日志
 logger = logging.getLogger(__name__)
@@ -192,12 +193,22 @@ async def stream_chat_completions(request: ChatCompletionRequest):
     
     extra_params = build_extra_params(request)
     
+    # ========== 新增：Skill 标记预加载 ==========
+    preloaded_skill_name = extract_skill_marker(messages)
+    if preloaded_skill_name:
+        logger.info(f"[流式] 检测到 Skill 标记: {preloaded_skill_name}，进行预加载")
+        if hasattr(strategy_cls, 'restore_from_marker'):
+            messages = strategy_cls.restore_from_marker(messages, preloaded_skill_name)
+            logger.debug(f"预加载后消息数量: {len(messages)}")
+    # ========== 预加载结束 ==========
+    
     # 状态变量
     accumulated_content = ""        # 累积的文本内容
     accumulated_reasoning = ""      # 累积的思考内容
     tool_calls_data = {}            # 累积的 tool_calls: {index: {id, name, arguments}}
     is_skill_call = None            # None=未确定, True=Skill, False=非Skill
     passthrough_mode = False        # 直接透传模式
+    current_skill_name = preloaded_skill_name  # 当前激活的 Skill（预加载或新调用）
     
     logger.info(">>> 开始第一次流式 LLM 调用...")
     
@@ -298,8 +309,12 @@ async def stream_chat_completions(request: ChatCompletionRequest):
                 f"tool_calls数量={len(tool_calls_data)}, is_skill={is_skill_call}")
     
     # 如果没有 Skill 调用，结束
+    # 注意：预加载时不附加 marker（marker 只在首次 Skill 调用时附加）
     if is_skill_call is not True:
         logger.info("无 Skill 调用，流式结束")
+        if current_skill_name:
+            logger.info(f"[流式预加载模式] Skill '{current_skill_name}' 已在上下文中，不附加新标记")
+        yield "data: [DONE]\n\n"
         return
     
     # 处理 Skill 调用：构建完整的 tool_call 并进行二次请求
@@ -345,13 +360,33 @@ async def stream_chat_completions(request: ChatCompletionRequest):
         second_call_params["thinking"] = {"type": "disabled"}
         logger.info("二次请求已关闭思考模式 (SKILL_SECOND_CALL_THINKING=false)")
     
+    # ========== 新增：在二次流式响应中附加 Skill 标记 ==========
+    # 需要拦截 [DONE]，在其之前插入标记
     async for line in openai_client.chat_completion_stream(
         messages=modified_messages,
         model=request.model,
         tools=tools if tools else None,
         **second_call_params
     ):
-        yield line + "\n\n"
+        # 检测 [DONE] 标记
+        if line.strip() == "data: [DONE]":
+            # 在 [DONE] 之前插入 Skill 标记
+            marker = f"\n<!-- @skill:{skill_name} -->"
+            marker_chunk = {
+                "id": f"skill-marker-{skill_name}",
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "delta": {"content": marker},
+                    "index": 0
+                }]
+            }
+            yield f"data: {json.dumps(marker_chunk, ensure_ascii=False)}\n\n"
+            logger.info(f"[流式] 已附加 Skill 标记: {skill_name}")
+            # 然后发送 [DONE]
+            yield line + "\n\n"
+        else:
+            yield line + "\n\n"
+    # ========== 标记附加结束 ==========
     
     logger.info("流式处理完成")
 
@@ -410,6 +445,17 @@ async def chat_completions(request: ChatCompletionRequest):
     tool_names = [t.get('function', {}).get('name', 'unknown') for t in tools] if tools else []
     logger.debug(f"最终工具列表: {tool_names}")
     
+    # ========== 新增：Skill 标记预加载 ==========
+    # 检查 messages 中是否有 Skill 标记，如有则预加载
+    preloaded_skill_name = extract_skill_marker(messages)
+    if preloaded_skill_name:
+        logger.info(f"检测到 Skill 标记: {preloaded_skill_name}，进行预加载")
+        # 根据策略预加载 Skill
+        if hasattr(strategy_cls, 'restore_from_marker'):
+            messages = strategy_cls.restore_from_marker(messages, preloaded_skill_name)
+            logger.debug(f"预加载后消息数量: {len(messages)}")
+    # ========== 预加载结束 ==========
+    
     # 第一次调用 LLM
     logger.info(">>> 开始第一次 LLM 调用...")
     response = await openai_client.chat_completion(
@@ -449,10 +495,11 @@ async def chat_completions(request: ChatCompletionRequest):
             break
     
     # 如果没有 Skill 调用，直接返回
+    # 注意：预加载时不再附加 marker（marker 只在首次 Skill 调用时附加）
     if not skill_tool_call:
         logger.info("未检测到 Skill 工具调用，直接返回第一次响应")
-        assistant_content = assistant_message.get('content', '')[:200]
-        logger.debug(f"助手回复预览: {assistant_content}...")
+        if preloaded_skill_name:
+            logger.info(f"[预加载模式] Skill '{preloaded_skill_name}' 已在上下文中，不附加新标记")
         return JSONResponse(content=response)
     
     logger.info(f"检测到 Skill 工具调用: {skill_tool_call}")
@@ -492,24 +539,39 @@ async def chat_completions(request: ChatCompletionRequest):
     
     # 记录最终响应信息
     final_choices = final_response.get("choices", [])
-    if final_choices:
-        final_content = final_choices[0].get('message', {}).get('content', '')[:200]
-        logger.debug(f"最终回复预览: {final_content}...")
+    final_assistant_message = final_choices[0].get("message", {}) if final_choices else {}
+    final_content = final_assistant_message.get('content', '') or ''
+    
+    if final_content:
+        logger.debug(f"最终回复预览: {final_content[:200]}...")
+    
+    # ========== 新增：附加 Skill 标记 ==========
+    # 在最终响应中附加当前使用的 Skill 标记
+    if skill_name and final_content:
+        final_content = append_skill_marker(final_content, skill_name)
+        logger.info(f"已附加 Skill 标记: {skill_name}")
+    # ========== 标记附加结束 ==========
     
     logger.info("请求处理完成")
     logger.info("="*60)
     
     # 构建增强响应：包含修改后的消息列表，让客户端可以维持完整上下文
-    # 将 assistant 的最终回复也添加到消息列表中
-    final_assistant_message = final_choices[0].get("message", {}) if final_choices else {}
+    # 将 assistant 的最终回复也添加到消息列表中（包含标记）
     complete_messages = modified_messages.copy()
     complete_messages.append({
         "role": "assistant",
-        "content": final_assistant_message.get("content", "")
+        "content": final_content
     })
     
-    # 在响应中添加额外字段
+    # 更新响应中的 content（附加标记后的）
     enhanced_response = final_response.copy()
+    enhanced_response["choices"] = enhanced_response.get("choices", []).copy()
+    if enhanced_response["choices"]:
+        enhanced_response["choices"][0] = enhanced_response["choices"][0].copy()
+        enhanced_response["choices"][0]["message"] = enhanced_response["choices"][0].get("message", {}).copy()
+        enhanced_response["choices"][0]["message"]["content"] = final_content
+    
+    # 保留 _skill_context 兼容旧客户端
     enhanced_response["_skill_context"] = {
         "skill_used": skill_name,
         "messages": complete_messages  # 包含完整消息链，客户端应用此更新消息历史

@@ -23,6 +23,7 @@ SKILL测试简单模仿/
 │   ├── config.py                 # 配置管理（环境变量）
 │   ├── models.py                 # Pydantic 数据模型
 │   ├── skill_loader.py           # Skill 加载器（扫描 & 解析 .md 文件）
+│   ├── skill_marker.py           # Skill 标记处理（提取/附加/移除）
 │   ├── openai_client.py          # OpenAI API 客户端
 │   ├── strategy_system.py        # 策略1: 系统提示词替换
 │   └── strategy_message.py       # 策略2: 消息注入
@@ -220,14 +221,14 @@ POST /v1/chat/completions
 
 ### 扩展参数
 
-| 参数                 | 类型                  | 说明                               |
-| -------------------- | --------------------- | ---------------------------------- |
-| `strategy`           | `system` \| `message` | 注入策略（默认从env环境变量读取）  |
-| `include_skill_tool` | `boolean`             | 是否包含 Skill 工具（默认 `true`） |
-| `stream`             | `boolean`             | 是否启用流式输出（默认 `false`）   |
-| `top_p`              | `float`               | 采样参数（直接透传上游）           |
-| `temperature`        | `float`               | 温度参数（直接透传上游）           |
-| `max_tokens`         | `integer`             | 最大 token 数（直接透传上游）      |
+| 参数                 | 类型                  | 说明                                                   |
+| -------------------- | --------------------- | ------------------------------------------------------ |
+| `strategy`           | `system` \| `message` | 注入策略（默认从env环境变量读取）                      |
+| `include_skill_tool` | `boolean`             | 是否包含 Skill 工具（**默认启用**，设置 `false` 关闭） |
+| `stream`             | `boolean`             | 是否启用流式输出（默认 `false`）                       |
+| `top_p`              | `float`               | 采样参数（直接透传上游）                               |
+| `temperature`        | `float`               | 温度参数（直接透传上游）                               |
+| `max_tokens`         | `integer`             | 最大 token 数（直接透传上游）                          |
 
 ### 流式请求
 
@@ -412,15 +413,76 @@ POST /v1/skills/clear
 
 ---
 
-## 测试脚本
+## Skill 标记与上下文恢复
 
-| 脚本                  | 说明                     |
-| --------------------- | ------------------------ |
-| `tests/test_skill.py` | 交互式 Skill 加载测试    |
-| `tests/run_test.py`   | 非交互式自动测试         |
-| `tests/chat_test.py`  | 多轮对话测试（真实 API） |
+为了让标准 OpenAI 客户端（不处理 `_skill_context`）也能在多轮对话中保持 Skill 上下文，服务端会在首次加载 Skill 时在回复末尾附加一个**不可见的标记**：
+
+```html
+<!-- @skill:技能名称 -->
+```
+
+### 工作原理
+
+```
+【首次触发 Skill】
+用户: "融资怎么操作？"
+     ↓
+LLM 调用 Skill("融资") → 注入知识库 → 生成回复
+     ↓
+服务端返回assistant: "融资操作流程如下...<!-- @skill:融资 -->"
+     ↓
+客户端保存 assistant 消息（包含标记）
+
+
+【后续追问】
+用户: "手续费多少？"
+     ↓
+客户端发送 messages（包含带标记的历史 assistant 消息）
+     ↓
+服务端检测到 <!-- @skill:融资 --> 标记
+     ↓
+自动恢复 Skill 上下文（重建 tool_call 链 + 注入知识库）
+     ↓
+LLM 直接回答（无需再次调用 Skill 工具）
+     ↓
+返回回复（不再附加新标记）
+```
+
+### 恢复机制
+
+当服务端检测到历史消息中有 Skill 标记时，会自动：
+
+1. **重建 tool_call 链**：生成随机 ID，插入完整的 `assistant(tool_calls)` + `tool(result)` 消息
+2. **注入 Skill 内容**：根据策略注入到 system prompt 或 messages
+3. **插入位置**：在首次带标记的 assistant 消息之前
+
+### 标记规则
+
+| 场景               | 是否附加标记  |
+| ------------------ | ------------- |
+| 首次调用 Skill     | ✅ 附加       |
+| 追问（预加载模式） | ❌ 不附加     |
+| 切换到新 Skill     | ✅ 附加新标记 |
+| 无 Skill 相关对话  | ❌ 不附加     |
+
+> **注意**：标记是 HTML 注释格式，大多数 UI 不会显示，但会保留在消息内容中。
 
 ---
+
+## 测试脚本
+
+| 脚本                        | 说明                            |
+| --------------------------- | ------------------------------- |
+| `tests/api_test.py`         | 多轮对话测试（真实 API）        |
+| `tests/stream_test.py`      | 流式对话测试（真实 API）        |
+| `tests/stream_chat_test.py` | 流式多轮对话（验证 Skill 标记） |
+| `tests/test_marker.py`      | Skill 标记模块单元测试          |
+
+---
+
+## 不足
+
+调用Skill工具只能调用一个无法并列调用。
 
 ## License
 

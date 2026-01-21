@@ -6,6 +6,7 @@ import re
 from typing import List, Dict, Any, Optional
 
 from .models import Skill
+from .skill_loader import skill_loader
 
 
 SKILL_PLACEHOLDER = "{{SKILL}}"
@@ -192,3 +193,104 @@ class SystemPromptStrategy:
             if msg.get("role") == "system" and SKILL_PLACEHOLDER in msg.get("content", ""):
                 return True
         return False
+    
+    @staticmethod
+    def restore_from_marker(
+        messages: List[Dict[str, Any]], 
+        skill_name: str
+    ) -> List[Dict[str, Any]]:
+        """
+        根据标记名称恢复 Skill 上下文（预加载）
+        
+        恢复完整的 tool_call 链结构：
+        1. 替换 system prompt 中的 {{SKILL}} 占位符
+        2. 在首次包含 marker 的 assistant 消息之前插入 tool_call 链
+        
+        Args:
+            messages: 消息列表
+            skill_name: 从标记中提取的技能名称
+            
+        Returns:
+            注入 Skill 后的消息列表
+        """
+        import uuid
+        import json
+        
+        # 获取 skill
+        skill = skill_loader.get_skill(skill_name)
+        if not skill:
+            return messages
+        
+        # 1. 先清除之前的 Skill 调用记录
+        filtered_messages = SystemPromptStrategy._filter_skill_tool_calls(messages)
+        
+        # 2. 替换系统提示词中的占位符
+        result = []
+        for msg in filtered_messages:
+            new_msg = msg.copy()
+            if msg.get("role") == "system":
+                content = msg.get("content", "")
+                
+                # 2a. 先还原之前的 Skill 内容为占位符
+                content = SystemPromptStrategy._restore_placeholder(content)
+                
+                # 2b. 如果有占位符，用标记包裹的新内容替换
+                if SKILL_PLACEHOLDER in content:
+                    wrapped_content = f"{SKILL_CONTENT_START}{skill.content}{SKILL_CONTENT_END}"
+                    content = content.replace(SKILL_PLACEHOLDER, wrapped_content)
+                
+                new_msg["content"] = content
+            result.append(new_msg)
+        
+        # 3. 找到首次包含 marker 的 assistant 消息位置
+        marker_assistant_idx = -1
+        for i, msg in enumerate(result):
+            if msg.get("role") == "assistant":
+                content = msg.get("content", "")
+                if isinstance(content, str) and "<!-- @skill:" in content:
+                    marker_assistant_idx = i
+                    break
+        
+        # 4. 生成随机 tool_call_id
+        tool_call_id = f"call_{uuid.uuid4().hex[:24]}"
+        
+        # 5. 构建 tool_call 链（不包含 skill 内容，因为已在 system prompt 中）
+        tool_call_messages = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "Skill",
+                        "arguments": json.dumps({"command": skill_name})
+                    }
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": f'<command-message>The "{skill_name}" skill has been loaded into system prompt.</command-message>'
+            }
+        ]
+        
+        if marker_assistant_idx >= 0:
+            # 在首次包含 marker 的 assistant 消息之前插入 tool_call 链
+            for i, msg in enumerate(tool_call_messages):
+                result.insert(marker_assistant_idx + i, msg)
+        else:
+            # 没有找到带 marker 的 assistant，在最后一个 user 消息之前插入
+            last_user_idx = -1
+            for i in range(len(result) - 1, -1, -1):
+                if result[i].get("role") == "user":
+                    last_user_idx = i
+                    break
+            
+            if last_user_idx >= 0:
+                for i, msg in enumerate(tool_call_messages):
+                    result.insert(last_user_idx + i, msg)
+            else:
+                result.extend(tool_call_messages)
+        
+        return result
