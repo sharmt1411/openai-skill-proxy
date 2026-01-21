@@ -17,7 +17,7 @@ from .skill_loader import skill_loader
 from .openai_client import openai_client
 from .strategy_system import SystemPromptStrategy
 from .strategy_message import MessageInjectionStrategy
-from .skill_marker import extract_skill_marker, append_skill_marker
+from .skill_marker import extract_skill_marker, append_skill_marker, strip_markers_from_messages
 
 # 配置日志
 logger = logging.getLogger(__name__)
@@ -209,6 +209,11 @@ async def stream_chat_completions(request: ChatCompletionRequest):
     is_skill_call = None            # None=未确定, True=Skill, False=非Skill
     passthrough_mode = False        # 直接透传模式
     current_skill_name = preloaded_skill_name  # 当前激活的 Skill（预加载或新调用）
+    
+    # ========== 清理 marker：LLM 不应该看到这些标记 ==========
+    messages = strip_markers_from_messages(messages)
+    logger.debug("[流式] 已从 messages 中移除所有 Skill 标记")
+    # ========== 清理结束 ==========
     
     logger.info(">>> 开始第一次流式 LLM 调用...")
     
@@ -455,6 +460,11 @@ async def chat_completions(request: ChatCompletionRequest):
             messages = strategy_cls.restore_from_marker(messages, preloaded_skill_name)
             logger.debug(f"预加载后消息数量: {len(messages)}")
     # ========== 预加载结束 ==========
+    
+    # ========== 清理 marker：LLM 不应该看到这些标记 ==========
+    messages = strip_markers_from_messages(messages)
+    logger.debug("已从 messages 中移除所有 Skill 标记")
+    # ========== 清理结束 ==========
     
     # 第一次调用 LLM
     logger.info(">>> 开始第一次 LLM 调用...")

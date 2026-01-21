@@ -455,6 +455,7 @@ LLM 直接回答（无需再次调用 Skill 工具）
 1. **重建 tool_call 链**：生成随机 ID，插入完整的 `assistant(tool_calls)` + `tool(result)` 消息
 2. **注入 Skill 内容**：根据策略注入到 system prompt 或 messages
 3. **插入位置**：在首次带标记的 assistant 消息之前
+4. **清理标记**：调用 LLM 前移除所有 assistant 消息中的 marker（LLM 不应看到这些标记）
 
 ### 标记规则
 
@@ -465,7 +466,7 @@ LLM 直接回答（无需再次调用 Skill 工具）
 | 切换到新 Skill     | ✅ 附加新标记 |
 | 无 Skill 相关对话  | ❌ 不附加     |
 
-> **注意**：标记是 HTML 注释格式，大多数 UI 不会显示，但会保留在消息内容中。
+> **注意**：标记仅用于前端与服务端之间传递上下文，不会发送给 LLM 模型。
 
 ---
 

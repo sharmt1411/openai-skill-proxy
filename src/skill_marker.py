@@ -104,3 +104,33 @@ def has_skill_marker(content: str) -> bool:
     if not content:
         return False
     return bool(SKILL_MARKER_PATTERN.search(content))
+
+
+def strip_markers_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    从 messages 中移除所有 assistant 消息的 Skill 标记
+    
+    用于在请求 LLM 之前清理标记，避免影响模型回复。
+    标记只用于前端传递，不应该发送给 LLM。
+    
+    Args:
+        messages: 消息列表
+        
+    Returns:
+        移除标记后的消息列表（新列表，不修改原始数据）
+    """
+    result = []
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            content = msg.get("content", "")
+            if isinstance(content, str) and has_skill_marker(content):
+                # 移除标记
+                new_msg = msg.copy()
+                new_msg["content"] = remove_skill_marker(content)
+                result.append(new_msg)
+            else:
+                result.append(msg)
+        else:
+            result.append(msg)
+    return result
+
