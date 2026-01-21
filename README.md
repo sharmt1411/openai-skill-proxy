@@ -18,7 +18,7 @@
 ## 项目架构
 
 ```
-SKILL测试简单模仿/
+openai-skill-proxy/
 ├── src/                          # 源代码目录
 │   ├── __init__.py
 │   ├── main.py                   # FastAPI 主服务入口

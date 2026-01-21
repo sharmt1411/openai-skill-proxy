@@ -18,7 +18,7 @@ An OpenAI-compatible API service implementing the [Claude Agent Skills](https://
 ## Project Structure
 
 ```
-SKILL测试简单模仿/
+openai-skill-proxy/
 ├── src/                          # Source code directory
 │   ├── __init__.py
 │   ├── main.py                   # FastAPI main service entry
